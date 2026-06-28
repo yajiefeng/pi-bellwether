@@ -17,6 +17,9 @@ const HERDR_BIN_CANDIDATES = [
 
 const readSourceEnum = StringEnum(["visible", "recent", "recent-unwrapped"] as const);
 const splitDirectionEnum = StringEnum(["right", "down"] as const);
+const waitStatusEnum = StringEnum(["idle", "working", "blocked", "done", "unknown"] as const);
+
+type WaitStatus = "idle" | "working" | "blocked" | "done" | "unknown";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -144,6 +147,10 @@ async function runHerdrJson(args: string[], options: { signal?: AbortSignal; tim
   };
 }
 
+async function sendEnterToPane(paneId: string, signal?: AbortSignal) {
+  return runHerdr(["pane", "send-keys", paneId, "Enter"], { signal });
+}
+
 function toolText(text: string, details: JsonRecord = {}) {
   return {
     content: [{ type: "text" as const, text }],
@@ -154,6 +161,11 @@ function toolText(text: string, details: JsonRecord = {}) {
 function clampLines(lines: unknown, fallback = 80) {
   if (typeof lines !== "number" || !Number.isFinite(lines)) return fallback;
   return Math.max(1, Math.min(500, Math.round(lines)));
+}
+
+function clampMilliseconds(value: unknown, fallback: number, max = 30 * 60_000) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(250, Math.min(max, Math.round(value)));
 }
 
 function formatAgent(record: JsonRecord, index: number) {
@@ -199,10 +211,365 @@ function prettyResult(run: HerdrJsonRun) {
   return JSON.stringify(run.result ?? run.envelope, null, 2);
 }
 
+function isWaitStatus(value: string): value is WaitStatus {
+  return ["idle", "working", "blocked", "done", "unknown"].includes(value);
+}
+
+function normalizeStatuses(value: unknown, fallback: WaitStatus[] = ["idle", "done", "blocked"]) {
+  const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+  const statuses = raw
+    .map((item) => String(item).trim())
+    .filter((item): item is WaitStatus => isWaitStatus(item));
+  return statuses.length > 0 ? Array.from(new Set(statuses)) : fallback;
+}
+
+function textLooksActive(text: string) {
+  return text
+    .split(/\r?\n/)
+    .slice(-16)
+    .some((line) => /\bWorking\.\.\.\s*$/.test(line.trim()));
+}
+
+async function sleep(ms: number, signal?: AbortSignal) {
+  if (signal?.aborted) throw new Error("Aborted.");
+
+  await new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>;
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(new Error("Aborted."));
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function agentRecordFromRun(run: HerdrJsonRun) {
+  const result = resultRecord(run);
+  return isRecord(result.agent) ? result.agent : result;
+}
+
+async function getAgentStatus(target: string, signal?: AbortSignal) {
+  const run = await runHerdrJson(["agent", "get", target], { signal });
+  const agent = agentRecordFromRun(run);
+  const status = getString(agent, "agent_status") || "unknown";
+  return { run, agent, status: isWaitStatus(status) ? status : ("unknown" as WaitStatus) };
+}
+
+async function waitForAgentStatus(params: {
+  target: string;
+  statuses?: WaitStatus[];
+  timeoutMs?: number;
+  intervalMs?: number;
+  signal?: AbortSignal;
+}) {
+  const statuses = params.statuses?.length ? params.statuses : ["idle", "done", "blocked"] as WaitStatus[];
+  const timeoutMs = clampMilliseconds(params.timeoutMs, 300_000);
+  const intervalMs = clampMilliseconds(params.intervalMs, 2_000, 30_000);
+  const deadline = Date.now() + timeoutMs;
+  let lastStatus: WaitStatus = "unknown";
+  let lastRun: HerdrJsonRun | undefined;
+  let lastAgent: JsonRecord | undefined;
+
+  while (Date.now() <= deadline) {
+    const current = await getAgentStatus(params.target, params.signal);
+    lastStatus = current.status;
+    lastRun = current.run;
+    lastAgent = current.agent;
+    if (statuses.includes(current.status)) {
+      return { status: current.status, run: current.run, agent: current.agent, timedOut: false };
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(intervalMs, remaining), params.signal);
+  }
+
+  return { status: lastStatus, run: lastRun, agent: lastAgent, timedOut: true };
+}
+
+export async function waitForAgentAfterSubmit(
+  params: {
+    target: string;
+    timeoutMs?: number;
+    intervalMs?: number;
+    startupTimeoutMs?: number;
+    settleStatuses?: WaitStatus[];
+    signal?: AbortSignal;
+  },
+  hooks: {
+    getStatus?: typeof getAgentStatus;
+    readText?: (target: string, signal?: AbortSignal) => Promise<string>;
+    sleep?: typeof sleep;
+  } = {},
+) {
+  const getStatus = hooks.getStatus || getAgentStatus;
+  const readText = hooks.readText || (async (target: string, signal?: AbortSignal) => {
+    const read = await readAgentText({ target, lines: 24, source: "recent-unwrapped", signal });
+    return read.text;
+  });
+  const wait = hooks.sleep || sleep;
+  const timeoutMs = clampMilliseconds(params.timeoutMs, 300_000);
+  const intervalMs = clampMilliseconds(params.intervalMs, 2_000, 30_000);
+  const startupTimeoutMs = clampMilliseconds(params.startupTimeoutMs, Math.min(15_000, timeoutMs), timeoutMs);
+  const settleStatuses = params.settleStatuses?.length ? params.settleStatuses : ["idle", "done", "blocked"] as WaitStatus[];
+  const deadline = Date.now() + timeoutMs;
+  const startupDeadline = Date.now() + startupTimeoutMs;
+  const startupIntervalMs = Math.min(intervalMs, 500);
+  let lastStatus: WaitStatus = "unknown";
+  let lastRun: HerdrJsonRun | undefined;
+  let lastAgent: JsonRecord | undefined;
+
+  while (Date.now() <= startupDeadline && Date.now() <= deadline) {
+    const current = await getStatus(params.target, params.signal);
+    lastStatus = current.status;
+    lastRun = current.run;
+    lastAgent = current.agent;
+    if (current.status === "working") {
+      break;
+    }
+
+    const remaining = Math.min(startupDeadline, deadline) - Date.now();
+    if (remaining <= 0) break;
+    await wait(Math.min(startupIntervalMs, remaining), params.signal);
+  }
+
+  if (lastStatus !== "working") {
+    return {
+      status: lastStatus,
+      run: lastRun,
+      agent: lastAgent,
+      timedOut: true,
+      started: false,
+      phase: "startup" as const,
+    };
+  }
+
+  while (Date.now() <= deadline) {
+    const current = await getStatus(params.target, params.signal);
+    lastStatus = current.status;
+    lastRun = current.run;
+    lastAgent = current.agent;
+    if (settleStatuses.includes(current.status)) {
+      const text = await readText(params.target, params.signal);
+      if (textLooksActive(text)) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await wait(Math.min(intervalMs, remaining), params.signal);
+        continue;
+      }
+      return {
+        status: current.status,
+        run: current.run,
+        agent: current.agent,
+        timedOut: false,
+        started: true,
+        phase: "settled" as const,
+      };
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await wait(Math.min(intervalMs, remaining), params.signal);
+  }
+
+  return {
+    status: lastStatus,
+    run: lastRun,
+    agent: lastAgent,
+    timedOut: true,
+    started: true,
+    phase: "settle" as const,
+  };
+}
+
+async function readAgentText(params: {
+  target: string;
+  lines?: number;
+  source?: "visible" | "recent" | "recent-unwrapped";
+  ansi?: boolean;
+  signal?: AbortSignal;
+}) {
+  const source = params.source || "recent-unwrapped";
+  const lines = clampLines(params.lines, 220);
+  const format = params.ansi ? "ansi" : "text";
+  const run = await runHerdrJson(["agent", "read", params.target, "--source", source, "--lines", String(lines), "--format", format], { signal: params.signal });
+  const result = resultRecord(run);
+  const read = isRecord(result.read) ? result.read : {};
+  return { run, read, text: getString(read, "text") || "" };
+}
+
 async function listAgents(includePanes: boolean, signal?: AbortSignal) {
   const agentRun = await runHerdrJson(["agent", "list"], { signal });
   const paneRun = includePanes ? await runHerdrJson(["pane", "list"], { signal }) : undefined;
   return { agentRun, paneRun, summary: formatAgentList(agentRun, paneRun) };
+}
+
+function agentTarget(record: JsonRecord) {
+  return getString(record, "name") || getString(record, "label") || getString(record, "terminal_id") || getString(record, "pane_id");
+}
+
+async function discoverReferenceTargets(signal?: AbortSignal) {
+  const { agentRun } = await listAgents(false, signal);
+  const agents = asRecords(resultRecord(agentRun).agents);
+  return agents
+    .map(agentTarget)
+    .filter((target): target is string => Boolean(target && target.startsWith("reference-")));
+}
+
+function buildMoaReferenceMessage(task: string, index: number, count: number) {
+  return [
+    "You are a reference advisor in a Mixture of Agents (MoA) process. You are NOT the acting agent and you do NOT execute anything: do not call tools, run commands, browse, access files/repositories/URLs, modify files, start services, or submit code.",
+    "",
+    "A separate aggregator/orchestrator model holds those capabilities and will take the actual actions. Your job is to give your most intelligent analysis of the state provided by the aggregator: understand the goal, reason about the problem, advise on what to do next, surface concrete strategy, likely pitfalls, risks, and anything the acting agent may miss.",
+    "",
+    "Respond with advice directly. Do not apologize for lack of access. Do not answer the user as the final assistant. Your response is private guidance for the aggregator.",
+    "",
+    `Reference ${index}/${count}. Aggregator task/context:`,
+    task,
+  ].join("\n");
+}
+
+async function runMoaReference(params: {
+  target: string;
+  task: string;
+  index: number;
+  count: number;
+  timeoutMs: number;
+  intervalMs: number;
+  lines: number;
+  source: "visible" | "recent" | "recent-unwrapped";
+  signal?: AbortSignal;
+}) {
+  let status: WaitStatus = "unknown";
+  let timedOut = false;
+  let text = "";
+  let error: string | undefined;
+
+  try {
+    const message = buildMoaReferenceMessage(params.task, params.index, params.count);
+    await runHerdrJson(["agent", "send", params.target, message], { signal: params.signal });
+    const { paneId } = await resolvePaneId(params.target, params.signal);
+    await sendEnterToPane(paneId, params.signal);
+
+    const wait = await waitForAgentAfterSubmit({
+      target: params.target,
+      settleStatuses: ["idle", "done", "blocked"],
+      timeoutMs: params.timeoutMs,
+      intervalMs: params.intervalMs,
+      signal: params.signal,
+    });
+    status = wait.status;
+    timedOut = wait.timedOut;
+    if (timedOut) {
+      error = wait.phase === "startup"
+        ? `Timed out waiting for ${params.target} to start; last status: ${status}.`
+        : `Timed out waiting for ${params.target} to settle; last status: ${status}.`;
+    }
+  } catch (caught) {
+    error = caught instanceof Error ? caught.message : String(caught);
+  }
+
+  try {
+    const read = await readAgentText({
+      target: params.target,
+      lines: params.lines,
+      source: params.source,
+      signal: params.signal,
+    });
+    text = read.text.trim();
+  } catch (caught) {
+    const readError = caught instanceof Error ? caught.message : String(caught);
+    error = error ? `${error}\nRead failed: ${readError}` : `Read failed: ${readError}`;
+  }
+
+  return { target: params.target, status, timedOut, text, error };
+}
+
+function buildMoaAggregatorMessage(task: string, context: string) {
+  return [
+    "Use the following Mixture of Agents reference context as private guidance.",
+    "You are the aggregator and acting model. Do not run another MoA reference round for this same task.",
+    "Synthesize the reference advice, decide the next step, and answer or call tools as needed.",
+    "",
+    "Original task:",
+    task,
+    "",
+    context,
+  ].join("\n");
+}
+
+async function runMoaRound(params: {
+  task: string;
+  refs?: string[];
+  timeoutMs?: number;
+  intervalMs?: number;
+  lines?: number;
+  source?: "visible" | "recent" | "recent-unwrapped";
+  signal?: AbortSignal;
+}) {
+  const refs = params.refs?.length ? params.refs : await discoverReferenceTargets(params.signal);
+  if (refs.length === 0) {
+    throw new Error("No reference agents found. Start or rename agents as reference-1, reference-2, etc., or pass refs explicitly.");
+  }
+
+  const timeoutMs = clampMilliseconds(params.timeoutMs, 300_000);
+  const intervalMs = clampMilliseconds(params.intervalMs, 2_000, 30_000);
+  const lines = clampLines(params.lines, 220);
+  const source = params.source || "recent-unwrapped";
+
+  const results = await Promise.all(refs.map((target, index) => runMoaReference({
+    target,
+    task: params.task,
+    index: index + 1,
+    count: refs.length,
+    timeoutMs,
+    intervalMs,
+    lines,
+    source,
+    signal: params.signal,
+  })));
+
+  const blocks = results.map((result, index) => {
+    const status = result.timedOut ? `${result.status}, timed out` : result.status;
+    const header = `Reference ${index + 1} — ${result.target} (status: ${status})`;
+    const body = result.text || "(no output)";
+    const error = result.error ? `\n\n[reference note]\n${result.error}` : "";
+    return `${header}:\n${body}${error}`;
+  });
+
+  const context = [
+    "[Mixture of Agents reference context]",
+    `References: ${refs.join(", ")}`,
+    "",
+    ...blocks.flatMap((block) => [block, ""]),
+    "Aggregator instruction:",
+    "Use the reference responses above as private context. You are the aggregator and acting model: answer the user directly or call tools as needed.",
+  ].join("\n").trim();
+
+  return { refs, results, context };
+}
+
+function assertMoaRoundComplete(round: Awaited<ReturnType<typeof runMoaRound>>) {
+  const failed = round.results.filter((result) => result.timedOut || result.error);
+  if (failed.length === 0) return;
+
+  const summary = failed
+    .map((result) => `${result.target}: ${result.error || `timed out with status ${result.status}`}`)
+    .join("\n");
+  throw new Error(`MoA reference round incomplete; not submitting to aggregator.\n${summary}`);
+}
+
+async function sendAndSubmit(target: string, message: string, signal?: AbortSignal) {
+  await runHerdrJson(["agent", "send", target, message], { signal });
+  const { paneId } = await resolvePaneId(target, signal);
+  await sendEnterToPane(paneId, signal);
+  return paneId;
 }
 
 async function resolvePaneId(target: string, signal?: AbortSignal) {
@@ -410,6 +777,120 @@ function parseReadCommand(input: string) {
   return { target, lines, source, ansi };
 }
 
+function parseWaitCommand(input: string) {
+  const tokens = splitCommandArgs(input);
+  const target = tokens.shift();
+  if (!target) throw new Error("Usage: /herdr-wait <target> [--status idle|done|blocked|working|unknown] [--timeout MS] [--interval MS]");
+
+  const statuses: string[] = [];
+  let timeoutMs = 300_000;
+  let intervalMs = 2_000;
+
+  for (let index = 0; index < tokens.length;) {
+    const token = tokens[index];
+
+    const statusOption = takeOptionValue(tokens, index, token, "--status");
+    if (statusOption) {
+      statuses.push(...statusOption.value.split(","));
+      index = statusOption.next;
+      continue;
+    }
+
+    const timeoutOption = takeOptionValue(tokens, index, token, "--timeout");
+    if (timeoutOption) {
+      timeoutMs = clampMilliseconds(Number(timeoutOption.value), timeoutMs);
+      index = timeoutOption.next;
+      continue;
+    }
+
+    const intervalOption = takeOptionValue(tokens, index, token, "--interval");
+    if (intervalOption) {
+      intervalMs = clampMilliseconds(Number(intervalOption.value), intervalMs, 30_000);
+      index = intervalOption.next;
+      continue;
+    }
+
+    throw new Error(`Unexpected argument: ${token}`);
+  }
+
+  return { target, statuses: normalizeStatuses(statuses), timeoutMs, intervalMs };
+}
+
+function parseMoaCommand(input: string, options: { allowTarget?: boolean; usage?: string } = {}) {
+  const tokens = splitCommandArgs(input);
+  let refs: string[] | undefined;
+  let target: string | undefined;
+  let timeoutMs = 300_000;
+  let intervalMs = 2_000;
+  let lines = 220;
+  let source: "visible" | "recent" | "recent-unwrapped" = "recent-unwrapped";
+  let task: string[] = [];
+
+  for (let index = 0; index < tokens.length;) {
+    const token = tokens[index];
+    if (token === "--") {
+      task = tokens.slice(index + 1);
+      break;
+    }
+
+    const refsOption = takeOptionValue(tokens, index, token, "--refs");
+    if (refsOption) {
+      refs = refsOption.value.split(",").map((item) => item.trim()).filter(Boolean);
+      index = refsOption.next;
+      continue;
+    }
+
+    const targetOption = options.allowTarget ? takeOptionValue(tokens, index, token, "--target") : undefined;
+    if (targetOption) {
+      target = targetOption.value.trim();
+      if (!target) throw new Error("--target requires a non-empty value.");
+      index = targetOption.next;
+      continue;
+    }
+
+    const timeoutOption = takeOptionValue(tokens, index, token, "--timeout");
+    if (timeoutOption) {
+      timeoutMs = clampMilliseconds(Number(timeoutOption.value), timeoutMs);
+      index = timeoutOption.next;
+      continue;
+    }
+
+    const intervalOption = takeOptionValue(tokens, index, token, "--interval");
+    if (intervalOption) {
+      intervalMs = clampMilliseconds(Number(intervalOption.value), intervalMs, 30_000);
+      index = intervalOption.next;
+      continue;
+    }
+
+    const linesOption = takeOptionValue(tokens, index, token, "--lines");
+    if (linesOption) {
+      lines = clampLines(Number(linesOption.value), lines);
+      index = linesOption.next;
+      continue;
+    }
+
+    const sourceOption = takeOptionValue(tokens, index, token, "--source");
+    if (sourceOption) {
+      if (!["visible", "recent", "recent-unwrapped"].includes(sourceOption.value)) {
+        throw new Error("--source must be visible, recent, or recent-unwrapped.");
+      }
+      source = sourceOption.value as "visible" | "recent" | "recent-unwrapped";
+      index = sourceOption.next;
+      continue;
+    }
+
+    task = tokens.slice(index);
+    break;
+  }
+
+  const taskText = task.join(" ").trim();
+  if (!taskText) {
+    throw new Error(options.usage || "Usage: /herdr-moa [--refs reference-1,reference-2] [--timeout MS] [--lines N] -- <task>");
+  }
+
+  return { refs, target: options.allowTarget ? target || "aggregator" : undefined, timeoutMs, intervalMs, lines, source, task: taskText };
+}
+
 function parseTargetAndText(input: string, usage: string) {
   const tokens = splitCommandArgs(input);
   const target = tokens.shift();
@@ -529,11 +1010,11 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
     }),
     async execute(_toolCallId, params, signal) {
       const { paneId, run: targetRun } = await resolvePaneId(params.target, signal);
-      const run = await runHerdrJson(["pane", "send-keys", paneId, "Enter"], { signal });
+      const run = await sendEnterToPane(paneId, signal);
       return toolText(`Pressed Enter in ${params.target} (${paneId}).`, {
         target: targetRun.result,
         command: commandForDisplay(run.args),
-        result: run.result,
+        stdout: run.stdout,
       });
     },
   });
@@ -560,6 +1041,71 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
       return toolText(text || `No output from ${params.target}.`, {
         command: commandForDisplay(run.args),
         read,
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "herdr_wait_agent",
+    label: "Wait For Herdr Agent",
+    description: "Wait until a Herdr agent target reaches one of the requested statuses.",
+    promptSnippet: "Wait for a Herdr target to become idle, done, or blocked before reading its output.",
+    parameters: Type.Object({
+      target: Type.String({ description: "Herdr target to wait for." }),
+      statuses: Type.Optional(Type.Array(waitStatusEnum, { description: "Statuses to stop on. Defaults to idle, done, blocked." })),
+      timeoutMs: Type.Optional(Type.Number({ minimum: 250, description: "Maximum wait time in milliseconds. Defaults to 300000." })),
+      intervalMs: Type.Optional(Type.Number({ minimum: 250, description: "Polling interval in milliseconds. Defaults to 2000." })),
+    }),
+    async execute(_toolCallId, params, signal) {
+      const wait = await waitForAgentStatus({
+        target: params.target,
+        statuses: normalizeStatuses(params.statuses),
+        timeoutMs: params.timeoutMs,
+        intervalMs: params.intervalMs,
+        signal,
+      });
+      const text = wait.timedOut
+        ? `Timed out waiting for ${params.target}; last status: ${wait.status}.`
+        : `${params.target} reached status ${wait.status}.`;
+      return toolText(text, {
+        timedOut: wait.timedOut,
+        status: wait.status,
+        agent: wait.agent,
+        command: wait.run ? commandForDisplay(wait.run.args) : undefined,
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "herdr_moa_round",
+    label: "Herdr MoA Round",
+    description: "Ask Herdr reference-* agents for private MoA guidance, wait for them, read their outputs, and return a reference context for the aggregator.",
+    promptSnippet: "Run a Herdr-MoA reference round before acting on a complex task.",
+    promptGuidelines: [
+      "Use herdr_moa_round when you need private advice from reference agents, then use the returned context before deciding or acting.",
+      "Reference agents are advisors only; the caller remains the aggregator and acting model.",
+    ],
+    parameters: Type.Object({
+      task: Type.String({ description: "Task/context to send to the reference agents." }),
+      refs: Type.Optional(Type.Array(Type.String(), { description: "Explicit reference targets. Defaults to agents named reference-*." })),
+      timeoutMs: Type.Optional(Type.Number({ minimum: 250, description: "Maximum wait time for each reference in milliseconds. Defaults to 300000." })),
+      intervalMs: Type.Optional(Type.Number({ minimum: 250, description: "Polling interval in milliseconds. Defaults to 2000." })),
+      lines: Type.Optional(Type.Number({ minimum: 1, maximum: 500, description: "Lines to read back from each reference. Defaults to 220." })),
+      source: Type.Optional(readSourceEnum),
+    }),
+    async execute(_toolCallId, params, signal) {
+      const round = await runMoaRound({
+        task: params.task,
+        refs: params.refs,
+        timeoutMs: params.timeoutMs,
+        intervalMs: params.intervalMs,
+        lines: params.lines,
+        source: params.source,
+        signal,
+      });
+      return toolText(round.context, {
+        refs: round.refs,
+        results: round.results,
       });
     },
   });
@@ -662,7 +1208,7 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
       try {
         const target = parseSingleTarget(args, "Usage: /herdr-submit <target>");
         const { paneId } = await resolvePaneId(target);
-        await runHerdrJson(["pane", "send-keys", paneId, "Enter"]);
+        await sendEnterToPane(paneId);
         ctx.ui.notify(`Pressed Enter in ${target} (${paneId}).`, "info");
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
@@ -680,6 +1226,61 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
         const result = resultRecord(run);
         const read = isRecord(result.read) ? result.read : {};
         await showEditor(ctx, `Herdr read: ${parsed.target}`, getString(read, "text") || "");
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+  });
+
+  pi.registerCommand("herdr-wait", {
+    description: "Wait for a Herdr target status: /herdr-wait <target> [--status idle|done|blocked] [--timeout MS]",
+    handler: async (args, ctx) => {
+      try {
+        const parsed = parseWaitCommand(args);
+        const wait = await waitForAgentStatus(parsed);
+        if (wait.timedOut) {
+          ctx.ui.notify(`Timed out waiting for ${parsed.target}; last status: ${wait.status}.`, "warning");
+        } else {
+          ctx.ui.notify(`${parsed.target} reached status ${wait.status}.`, "info");
+        }
+        await showEditor(ctx, `Herdr wait: ${parsed.target}`, JSON.stringify({
+          timedOut: wait.timedOut,
+          status: wait.status,
+          agent: wait.agent,
+        }, null, 2));
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+  });
+
+  pi.registerCommand("herdr-moa", {
+    description: "Run a Herdr-MoA reference round and preview the context: /herdr-moa [--refs reference-1,reference-2] -- <task>",
+    handler: async (args, ctx) => {
+      try {
+        const parsed = parseMoaCommand(args);
+        const round = await runMoaRound(parsed);
+        await showEditor(ctx, "Herdr MoA reference context", round.context);
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+  });
+
+  pi.registerCommand("herdr-moa-act", {
+    description: "Run a Herdr-MoA reference round and submit the context to an aggregator target",
+    handler: async (args, ctx) => {
+      try {
+        const parsed = parseMoaCommand(args, {
+          allowTarget: true,
+          usage: "Usage: /herdr-moa-act [--target aggregator] [--refs reference-1,reference-2] [--timeout MS] [--lines N] -- <task>",
+        });
+        const round = await runMoaRound(parsed);
+        assertMoaRoundComplete(round);
+        const target = parsed.target || "aggregator";
+        const message = buildMoaAggregatorMessage(parsed.task, round.context);
+        const paneId = await sendAndSubmit(target, message);
+        ctx.ui.notify(`Sent MoA context from ${round.refs.length} reference(s) to ${target} (${paneId}).`, "info");
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }

@@ -32,10 +32,17 @@ PI_OFFLINE=1 pi -e /path/to/pi-bellwether --help
 - `/herdr-send <target> <message>` — send literal text to a Herdr agent target.
 - `/herdr-submit <target>` — press Enter in the target agent's pane.
 - `/herdr-read <target> [--lines N] [--source visible|recent|recent-unwrapped] [--ansi]` — read recent output.
+- `/herdr-wait <target> [--status idle|done|blocked|working|unknown] [--timeout MS] [--interval MS]` — wait until a target reaches a status.
+- `/herdr-moa [--refs reference-1,reference-2] [--timeout MS] [--lines N] -- <task>` — ask reference agents for MoA-style private guidance, wait for them, and preview the aggregator context.
+- `/herdr-moa-act [--target aggregator] [--refs reference-1,reference-2] [--timeout MS] [--lines N] -- <task>` — ask reference agents for guidance, then send and submit the synthesized context to the aggregator target.
 - `/herdr-focus <target>` — focus an agent target.
 - `/herdr-stop <target>` — close the target agent's pane after confirmation.
 
 Targets are whatever `herdr agent` accepts: terminal ids, pane ids, unique agent names, detected/reported labels, and legacy pane ids.
+
+`/herdr-moa` and `/herdr-moa-act` default to agents named `reference-*`. These agents should act as Hermes-style reference advisors: they analyze the aggregator's task/context and return private guidance, but they do not run commands, modify files, or act as the final assistant. The caller remains the aggregator and acting model.
+
+Use `/herdr-moa` when you want to inspect the reference context before acting. Use `/herdr-moa-act` when you want the full loop: references run in parallel, Bellwether waits for them, then the context is submitted to `aggregator` (or the target passed with `--target`) so it can continue.
 
 ## LLM tools
 
@@ -45,6 +52,8 @@ Targets are whatever `herdr agent` accepts: terminal ids, pane ids, unique agent
 - `herdr_send_message`
 - `herdr_submit`
 - `herdr_read_agent`
+- `herdr_wait_agent`
+- `herdr_moa_round`
 - `herdr_focus_agent`
 - `herdr_stop_agent`
 

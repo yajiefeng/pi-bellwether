@@ -19,6 +19,7 @@
   },
   "scripts": {
     "check": "bun --check extensions/pi-bellwether.ts",
+    "test": "bun test",
     "smoke": "bash -lc 'PI_OFFLINE=1 pi -e . --help >/tmp/pi-bellwether-help.out 2>/tmp/pi-bellwether-help.err; status=$?; rg -n \"pi-bellwether|herdr_|cannot load|Error loading\" /tmp/pi-bellwether-help.out /tmp/pi-bellwether-help.err || true; exit $status'"
   },
   "peerDependencies": {
