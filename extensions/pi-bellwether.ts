@@ -14,12 +14,22 @@ const HERDR_BIN_CANDIDATES = [
   "/usr/local/bin/herdr",
   "herdr",
 ];
+const PI_BIN_CANDIDATES = [
+  join(homedir(), ".local/bin/pi"),
+  "/opt/homebrew/bin/pi",
+  "/usr/local/bin/pi",
+  "pi",
+];
 
 const readSourceEnum = StringEnum(["visible", "recent", "recent-unwrapped"] as const);
 const splitDirectionEnum = StringEnum(["right", "down"] as const);
 const waitStatusEnum = StringEnum(["idle", "working", "blocked", "done", "unknown"] as const);
+const moaReferenceModeEnum = StringEnum(["stateless", "existing"] as const);
+const MOA_REFERENCE_ADVICE_START = "MOA_REFERENCE_ADVICE_START";
+const MOA_REFERENCE_ADVICE_END = "MOA_REFERENCE_ADVICE_END";
 
 type WaitStatus = "idle" | "working" | "blocked" | "done" | "unknown";
+type MoaReferenceMode = "stateless" | "existing";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -148,7 +158,11 @@ async function runHerdrJson(args: string[], options: { signal?: AbortSignal; tim
 }
 
 async function sendEnterToPane(paneId: string, signal?: AbortSignal) {
-  return runHerdr(["pane", "send-keys", paneId, "Enter"], { signal });
+  return runHerdr(["pane", "run", paneId, ""], { signal });
+}
+
+async function runTextInPane(paneId: string, text: string, signal?: AbortSignal) {
+  return runHerdr(["pane", "run", paneId, text], { signal });
 }
 
 function toolText(text: string, details: JsonRecord = {}) {
@@ -228,6 +242,75 @@ function textLooksActive(text: string) {
     .split(/\r?\n/)
     .slice(-16)
     .some((line) => /\bWorking\.\.\.\s*$/.test(line.trim()));
+}
+
+function sanitizeAgentName(value: string) {
+  const sanitized = value.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  return sanitized || "reference";
+}
+
+export function extractReferenceAdvice(text: string) {
+  let lastPair = "";
+  let lastNonEmptyPair = "";
+  let sawPair = false;
+  let searchFrom = 0;
+
+  while (searchFrom < text.length) {
+    const start = text.indexOf(MOA_REFERENCE_ADVICE_START, searchFrom);
+    if (start === -1) break;
+
+    const adviceStart = start + MOA_REFERENCE_ADVICE_START.length;
+    const end = text.indexOf(MOA_REFERENCE_ADVICE_END, adviceStart);
+    if (end === -1) break;
+
+    sawPair = true;
+    lastPair = text.slice(adviceStart, end).trim();
+    if (lastPair) lastNonEmptyPair = lastPair;
+    searchFrom = end + MOA_REFERENCE_ADVICE_END.length;
+  }
+
+  return sawPair ? lastNonEmptyPair || lastPair : text.trim();
+}
+
+function hasReferenceAdvice(text: string) {
+  return text.includes(MOA_REFERENCE_ADVICE_START)
+    && text.includes(MOA_REFERENCE_ADVICE_END)
+    && extractReferenceAdvice(text).length > 0;
+}
+
+async function waitForReferenceAdvice(params: {
+  target: string;
+  timeoutMs: number;
+  intervalMs: number;
+  lines: number;
+  source: "visible" | "recent" | "recent-unwrapped";
+  signal?: AbortSignal;
+}) {
+  const deadline = Date.now() + clampMilliseconds(params.timeoutMs, 300_000);
+  const intervalMs = clampMilliseconds(params.intervalMs, 2_000, 30_000);
+  const lines = clampLines(Math.max(params.lines, 120), 500);
+  let text = "";
+
+  while (Date.now() <= deadline) {
+    const read = await readAgentText({
+      target: params.target,
+      lines,
+      source: params.source,
+      signal: params.signal,
+    });
+    text = read.text;
+    if (hasReferenceAdvice(text)) {
+      const current = await getAgentStatus(params.target, params.signal);
+      return { text, status: current.status, timedOut: false };
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(intervalMs, remaining), params.signal);
+  }
+
+  const current = await getAgentStatus(params.target, params.signal);
+  return { text, status: current.status, timedOut: true };
 }
 
 async function sleep(ms: number, signal?: AbortSignal) {
@@ -430,9 +513,74 @@ function buildMoaReferenceMessage(task: string, index: number, count: number) {
     "",
     "Respond with advice directly. Do not apologize for lack of access. Do not answer the user as the final assistant. Your response is private guidance for the aggregator.",
     "",
+    "Wrap only your advice between these exact marker lines so the aggregator can extract your answer cleanly:",
+    MOA_REFERENCE_ADVICE_START,
+    MOA_REFERENCE_ADVICE_END,
+    "",
     `Reference ${index}/${count}. Aggregator task/context:`,
     task,
   ].join("\n");
+}
+
+async function launchContextForTarget(target: string | undefined, signal?: AbortSignal) {
+  if (target) {
+    const run = await runHerdrJson(["agent", "get", target], { signal });
+    const agent = agentRecordFromRun(run);
+    return {
+      cwd: getString(agent, "cwd") || getString(agent, "foreground_cwd") || process.cwd(),
+      workspaceId: getString(agent, "workspace_id"),
+      tabId: getString(agent, "tab_id"),
+    };
+  }
+
+  try {
+    const { agentRun } = await listAgents(false, signal);
+    const focused = asRecords(resultRecord(agentRun).agents).find((agent) => getBoolean(agent, "focused"));
+    if (focused) {
+      return {
+        cwd: getString(focused, "cwd") || getString(focused, "foreground_cwd") || process.cwd(),
+        workspaceId: getString(focused, "workspace_id"),
+        tabId: getString(focused, "tab_id"),
+      };
+    }
+  } catch {
+    // Fall back to the Pi process cwd when Herdr cannot identify a focused pane.
+  }
+
+  return { cwd: process.cwd(), workspaceId: undefined, tabId: undefined };
+}
+
+async function startStatelessReferenceAgent(params: {
+  label: string;
+  runId: string;
+  index: number;
+  launchContext: { cwd?: string; workspaceId?: string; tabId?: string };
+  signal?: AbortSignal;
+}) {
+  const pi = await firstExecutable(PI_BIN_CANDIDATES);
+  const target = `${sanitizeAgentName(params.label)}-run-${params.runId}-${params.index}`;
+  const args = buildStartArgs({
+    name: target,
+    command: [
+      pi,
+      "--no-tools",
+      "--no-context-files",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-extensions",
+    ],
+    cwd: params.launchContext.cwd,
+    workspaceId: params.launchContext.workspaceId,
+    tabId: params.launchContext.tabId,
+    split: "down",
+    env: ["PI_OFFLINE=1"],
+    focus: false,
+  });
+  const run = await runHerdrJson(args, { signal: params.signal });
+  const agent = agentRecordFromRun(run);
+  const paneId = getString(agent, "pane_id");
+  if (!paneId) throw new Error(`Started ${target}, but Herdr did not return a pane id.`);
+  return { target, paneId, run };
 }
 
 async function runMoaReference(params: {
@@ -453,9 +601,8 @@ async function runMoaReference(params: {
 
   try {
     const message = buildMoaReferenceMessage(params.task, params.index, params.count);
-    await runHerdrJson(["agent", "send", params.target, message], { signal: params.signal });
     const { paneId } = await resolvePaneId(params.target, params.signal);
-    await sendEnterToPane(paneId, params.signal);
+    await runTextInPane(paneId, message, params.signal);
 
     const wait = await waitForAgentAfterSubmit({
       target: params.target,
@@ -491,6 +638,103 @@ async function runMoaReference(params: {
   return { target: params.target, status, timedOut, text, error };
 }
 
+async function runMoaStatelessReference(params: {
+  label: string;
+  task: string;
+  runId: string;
+  index: number;
+  count: number;
+  timeoutMs: number;
+  intervalMs: number;
+  lines: number;
+  source: "visible" | "recent" | "recent-unwrapped";
+  launchContext: { cwd?: string; workspaceId?: string; tabId?: string };
+  signal?: AbortSignal;
+}) {
+  let target = params.label;
+  let paneId: string | undefined;
+  let status: WaitStatus = "unknown";
+  let timedOut = false;
+  let text = "";
+  let error: string | undefined;
+
+  try {
+    const started = await startStatelessReferenceAgent({
+      label: params.label,
+      runId: params.runId,
+      index: params.index,
+      launchContext: params.launchContext,
+      signal: params.signal,
+    });
+    target = started.target;
+    paneId = started.paneId;
+
+    const ready = await waitForAgentStatus({
+      target,
+      statuses: ["idle", "done"],
+      timeoutMs: 60_000,
+      intervalMs: 500,
+      signal: params.signal,
+    });
+    if (ready.timedOut) {
+      status = ready.status;
+      timedOut = true;
+      throw new Error(`Timed out waiting for ${target} to become ready; last status: ${ready.status}.`);
+    }
+
+    const message = buildMoaReferenceMessage(params.task, params.index, params.count);
+    await runTextInPane(paneId, message, params.signal);
+
+    const wait = await waitForReferenceAdvice({
+      target,
+      timeoutMs: params.timeoutMs,
+      intervalMs: params.intervalMs,
+      lines: params.lines,
+      source: params.source,
+      signal: params.signal,
+    });
+    timedOut = wait.timedOut;
+    status = timedOut ? wait.status : "done";
+    text = extractReferenceAdvice(wait.text);
+    if (timedOut) {
+      throw new Error(`Timed out waiting for ${target} to emit MOA_REFERENCE_ADVICE_END; last status: ${status}.`);
+    }
+  } catch (caught) {
+    error = caught instanceof Error ? caught.message : String(caught);
+  }
+
+  if (!text) try {
+    const read = await readAgentText({
+      target,
+      lines: params.lines,
+      source: params.source,
+      signal: params.signal,
+    });
+    text = extractReferenceAdvice(read.text);
+  } catch (caught) {
+    const readError = caught instanceof Error ? caught.message : String(caught);
+    error = error ? `${error}\nRead failed: ${readError}` : `Read failed: ${readError}`;
+  }
+
+  if (paneId) {
+    try {
+      await runHerdrJson(["pane", "close", paneId], { signal: params.signal });
+    } catch (caught) {
+      const cleanupError = caught instanceof Error ? caught.message : String(caught);
+      error = error ? `${error}\nCleanup failed: ${cleanupError}` : `Cleanup failed: ${cleanupError}`;
+    }
+  }
+
+  return {
+    target: params.label,
+    runTarget: target,
+    status,
+    timedOut,
+    text,
+    error,
+  };
+}
+
 function buildMoaAggregatorMessage(task: string, context: string) {
   return [
     "Use the following Mixture of Agents reference context as private guidance.",
@@ -507,13 +751,20 @@ function buildMoaAggregatorMessage(task: string, context: string) {
 async function runMoaRound(params: {
   task: string;
   refs?: string[];
+  referenceMode?: MoaReferenceMode;
+  contextTarget?: string;
   timeoutMs?: number;
   intervalMs?: number;
   lines?: number;
   source?: "visible" | "recent" | "recent-unwrapped";
   signal?: AbortSignal;
 }) {
-  const refs = params.refs?.length ? params.refs : await discoverReferenceTargets(params.signal);
+  const referenceMode = params.referenceMode || "stateless";
+  const refs = params.refs?.length
+    ? params.refs
+    : referenceMode === "existing"
+      ? await discoverReferenceTargets(params.signal)
+      : ["reference-1", "reference-2"];
   if (refs.length === 0) {
     throw new Error("No reference agents found. Start or rename agents as reference-1, reference-2, etc., or pass refs explicitly.");
   }
@@ -522,18 +773,38 @@ async function runMoaRound(params: {
   const intervalMs = clampMilliseconds(params.intervalMs, 2_000, 30_000);
   const lines = clampLines(params.lines, 220);
   const source = params.source || "recent-unwrapped";
+  const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const launchContext = referenceMode === "stateless"
+    ? await launchContextForTarget(params.contextTarget, params.signal)
+    : undefined;
 
-  const results = await Promise.all(refs.map((target, index) => runMoaReference({
-    target,
-    task: params.task,
-    index: index + 1,
-    count: refs.length,
-    timeoutMs,
-    intervalMs,
-    lines,
-    source,
-    signal: params.signal,
-  })));
+  const results = await Promise.all(refs.map((target, index) => (
+    referenceMode === "existing"
+      ? runMoaReference({
+        target,
+        task: params.task,
+        index: index + 1,
+        count: refs.length,
+        timeoutMs,
+        intervalMs,
+        lines,
+        source,
+        signal: params.signal,
+      })
+      : runMoaStatelessReference({
+        label: target,
+        task: params.task,
+        runId,
+        index: index + 1,
+        count: refs.length,
+        timeoutMs,
+        intervalMs,
+        lines,
+        source,
+        launchContext: launchContext || { cwd: process.cwd() },
+        signal: params.signal,
+      })
+  )));
 
   const blocks = results.map((result, index) => {
     const status = result.timedOut ? `${result.status}, timed out` : result.status;
@@ -546,6 +817,7 @@ async function runMoaRound(params: {
   const context = [
     "[Mixture of Agents reference context]",
     `References: ${refs.join(", ")}`,
+    `Reference mode: ${referenceMode}`,
     "",
     ...blocks.flatMap((block) => [block, ""]),
     "Aggregator instruction:",
@@ -566,9 +838,8 @@ function assertMoaRoundComplete(round: Awaited<ReturnType<typeof runMoaRound>>) 
 }
 
 async function sendAndSubmit(target: string, message: string, signal?: AbortSignal) {
-  await runHerdrJson(["agent", "send", target, message], { signal });
   const { paneId } = await resolvePaneId(target, signal);
-  await sendEnterToPane(paneId, signal);
+  await runTextInPane(paneId, message, signal);
   return paneId;
 }
 
@@ -820,6 +1091,7 @@ function parseMoaCommand(input: string, options: { allowTarget?: boolean; usage?
   const tokens = splitCommandArgs(input);
   let refs: string[] | undefined;
   let target: string | undefined;
+  let referenceMode: MoaReferenceMode = "stateless";
   let timeoutMs = 300_000;
   let intervalMs = 2_000;
   let lines = 220;
@@ -837,6 +1109,18 @@ function parseMoaCommand(input: string, options: { allowTarget?: boolean; usage?
     if (refsOption) {
       refs = refsOption.value.split(",").map((item) => item.trim()).filter(Boolean);
       index = refsOption.next;
+      continue;
+    }
+
+    if (token === "--existing-refs") {
+      referenceMode = "existing";
+      index += 1;
+      continue;
+    }
+
+    if (token === "--stateless") {
+      referenceMode = "stateless";
+      index += 1;
       continue;
     }
 
@@ -888,7 +1172,7 @@ function parseMoaCommand(input: string, options: { allowTarget?: boolean; usage?
     throw new Error(options.usage || "Usage: /herdr-moa [--refs reference-1,reference-2] [--timeout MS] [--lines N] -- <task>");
   }
 
-  return { refs, target: options.allowTarget ? target || "aggregator" : undefined, timeoutMs, intervalMs, lines, source, task: taskText };
+  return { refs, target: options.allowTarget ? target || "aggregator" : undefined, referenceMode, timeoutMs, intervalMs, lines, source, task: taskText };
 }
 
 function parseTargetAndText(input: string, usage: string) {
@@ -1079,15 +1363,18 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
   pi.registerTool({
     name: "herdr_moa_round",
     label: "Herdr MoA Round",
-    description: "Ask Herdr reference-* agents for private MoA guidance, wait for them, read their outputs, and return a reference context for the aggregator.",
+    description: "Run a Herdr-MoA reference round, wait for all references, read their outputs, and return a reference context for the aggregator.",
     promptSnippet: "Run a Herdr-MoA reference round before acting on a complex task.",
     promptGuidelines: [
       "Use herdr_moa_round when you need private advice from reference agents, then use the returned context before deciding or acting.",
+      "Default referenceMode is stateless: Bellwether starts fresh temporary Pi references for the round and closes them after reading output.",
       "Reference agents are advisors only; the caller remains the aggregator and acting model.",
     ],
     parameters: Type.Object({
       task: Type.String({ description: "Task/context to send to the reference agents." }),
-      refs: Type.Optional(Type.Array(Type.String(), { description: "Explicit reference targets. Defaults to agents named reference-*." })),
+      refs: Type.Optional(Type.Array(Type.String(), { description: "Reference labels in stateless mode, or Herdr targets in existing mode. Defaults to reference-1 and reference-2." })),
+      referenceMode: Type.Optional(moaReferenceModeEnum),
+      contextTarget: Type.Optional(Type.String({ description: "Herdr target whose cwd/workspace should be used for stateless temporary references." })),
       timeoutMs: Type.Optional(Type.Number({ minimum: 250, description: "Maximum wait time for each reference in milliseconds. Defaults to 300000." })),
       intervalMs: Type.Optional(Type.Number({ minimum: 250, description: "Polling interval in milliseconds. Defaults to 2000." })),
       lines: Type.Optional(Type.Number({ minimum: 1, maximum: 500, description: "Lines to read back from each reference. Defaults to 220." })),
@@ -1097,6 +1384,8 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
       const round = await runMoaRound({
         task: params.task,
         refs: params.refs,
+        referenceMode: params.referenceMode,
+        contextTarget: params.contextTarget,
         timeoutMs: params.timeoutMs,
         intervalMs: params.intervalMs,
         lines: params.lines,
@@ -1273,11 +1562,11 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
       try {
         const parsed = parseMoaCommand(args, {
           allowTarget: true,
-          usage: "Usage: /herdr-moa-act [--target aggregator] [--refs reference-1,reference-2] [--timeout MS] [--lines N] -- <task>",
+          usage: "Usage: /herdr-moa-act [--target aggregator] [--refs reference-1,reference-2] [--existing-refs] [--timeout MS] [--lines N] -- <task>",
         });
-        const round = await runMoaRound(parsed);
-        assertMoaRoundComplete(round);
         const target = parsed.target || "aggregator";
+        const round = await runMoaRound({ ...parsed, contextTarget: target });
+        assertMoaRoundComplete(round);
         const message = buildMoaAggregatorMessage(parsed.task, round.context);
         const paneId = await sendAndSubmit(target, message);
         ctx.ui.notify(`Sent MoA context from ${round.refs.length} reference(s) to ${target} (${paneId}).`, "info");

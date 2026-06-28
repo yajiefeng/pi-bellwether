@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { waitForAgentAfterSubmit } from "../extensions/pi-bellwether.ts";
+import { extractReferenceAdvice, waitForAgentAfterSubmit } from "../extensions/pi-bellwether.ts";
 
 const fakeRun = {
   stdout: "",
@@ -81,4 +81,48 @@ test("does not settle while pane output still shows an active Working spinner", 
   expect(result.timedOut).toBe(false);
   expect(result.status).toBe("done");
   expect(seen).toEqual(["working", "done", "done"]);
+});
+
+test("extracts stateless reference advice between marker lines", () => {
+  const text = [
+    "startup noise",
+    "MOA_REFERENCE_ADVICE_START",
+    "Use the smallest implementation path.",
+    "Watch the API boundary.",
+    "MOA_REFERENCE_ADVICE_END",
+    "prompt/status noise",
+  ].join("\n");
+
+  expect(extractReferenceAdvice(text)).toBe("Use the smallest implementation path.\nWatch the API boundary.");
+});
+
+test("extracts the last non-empty reference advice when the prompt echo contains empty markers", () => {
+  const text = [
+    "Wrap only your advice between these exact marker lines so the aggregator can extract your answer cleanly:",
+    "MOA_REFERENCE_ADVICE_START",
+    "MOA_REFERENCE_ADVICE_END",
+    "",
+    "assistant output",
+    "MOA_REFERENCE_ADVICE_START",
+    "Check the sync boundary before acting.",
+    "MOA_REFERENCE_ADVICE_END",
+  ].join("\n");
+
+  expect(extractReferenceAdvice(text)).toBe("Check the sync boundary before acting.");
+});
+
+test("does not treat an empty marker pair from the prompt echo as advice", () => {
+  const text = [
+    "Wrap only your advice between these exact marker lines so the aggregator can extract your answer cleanly:",
+    "MOA_REFERENCE_ADVICE_START",
+    "MOA_REFERENCE_ADVICE_END",
+    "Reference 1/2. Aggregator task/context:",
+    "Do the thing.",
+  ].join("\n");
+
+  expect(extractReferenceAdvice(text)).toBe("");
+});
+
+test("keeps full reference text when markers are absent", () => {
+  expect(extractReferenceAdvice("  plain advice  ")).toBe("plain advice");
 });
