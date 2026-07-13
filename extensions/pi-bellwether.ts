@@ -2,9 +2,11 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { execFile } from "node:child_process";
-import { access, constants } from "node:fs/promises";
-import { homedir } from "node:os";
+import { access, constants, mkdtemp, rm } from "node:fs/promises";
+import net from "node:net";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_BUFFER = 4 * 1024 * 1024;
@@ -14,9 +16,21 @@ const HERDR_BIN_CANDIDATES = [
   "/usr/local/bin/herdr",
   "herdr",
 ];
+const PI_BIN_CANDIDATES = [
+  join(homedir(), ".local/bin/pi"),
+  "/opt/homebrew/bin/pi",
+  "/usr/local/bin/pi",
+  "pi",
+];
+const REFERENCE_RUNNER_PATH = fileURLToPath(new URL("../bin/pi-bellwether-reference-runner.mjs", import.meta.url));
 
 const readSourceEnum = StringEnum(["visible", "recent", "recent-unwrapped"] as const);
 const splitDirectionEnum = StringEnum(["right", "down"] as const);
+const waitStatusEnum = StringEnum(["idle", "working", "blocked", "done", "unknown"] as const);
+const moaReferenceModeEnum = StringEnum(["stateless", "existing"] as const);
+
+type WaitStatus = "idle" | "working" | "blocked" | "done" | "unknown";
+type MoaReferenceMode = "stateless" | "existing";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -144,6 +158,14 @@ async function runHerdrJson(args: string[], options: { signal?: AbortSignal; tim
   };
 }
 
+async function sendEnterToPane(paneId: string, signal?: AbortSignal) {
+  return runHerdr(["pane", "run", paneId, ""], { signal });
+}
+
+async function runTextInPane(paneId: string, text: string, signal?: AbortSignal) {
+  return runHerdr(["pane", "run", paneId, text], { signal });
+}
+
 function toolText(text: string, details: JsonRecord = {}) {
   return {
     content: [{ type: "text" as const, text }],
@@ -154,6 +176,11 @@ function toolText(text: string, details: JsonRecord = {}) {
 function clampLines(lines: unknown, fallback = 80) {
   if (typeof lines !== "number" || !Number.isFinite(lines)) return fallback;
   return Math.max(1, Math.min(500, Math.round(lines)));
+}
+
+function clampMilliseconds(value: unknown, fallback: number, max = 30 * 60_000) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(250, Math.min(max, Math.round(value)));
 }
 
 function formatAgent(record: JsonRecord, index: number) {
@@ -199,10 +226,404 @@ function prettyResult(run: HerdrJsonRun) {
   return JSON.stringify(run.result ?? run.envelope, null, 2);
 }
 
+function isWaitStatus(value: string): value is WaitStatus {
+  return ["idle", "working", "blocked", "done", "unknown"].includes(value);
+}
+
+function normalizeStatuses(value: unknown, fallback: WaitStatus[] = ["idle", "done", "blocked"]) {
+  const raw = Array.isArray(value) ? value : typeof value === "string" ? value.split(",") : [];
+  const statuses = raw
+    .map((item) => String(item).trim())
+    .filter((item): item is WaitStatus => isWaitStatus(item));
+  return statuses.length > 0 ? Array.from(new Set(statuses)) : fallback;
+}
+
+function sanitizeAgentName(value: string) {
+  const sanitized = value.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  return sanitized || "reference";
+}
+
+async function sleep(ms: number, signal?: AbortSignal) {
+  if (signal?.aborted) throw new Error("Aborted.");
+
+  await new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>;
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(new Error("Aborted."));
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function agentRecordFromRun(run: HerdrJsonRun) {
+  const result = resultRecord(run);
+  return isRecord(result.agent) ? result.agent : result;
+}
+
+async function getAgentStatus(target: string, signal?: AbortSignal) {
+  const run = await runHerdrJson(["agent", "get", target], { signal });
+  const agent = agentRecordFromRun(run);
+  const status = getString(agent, "agent_status") || "unknown";
+  return { run, agent, status: isWaitStatus(status) ? status : ("unknown" as WaitStatus) };
+}
+
+async function waitForAgentStatus(params: {
+  target: string;
+  statuses?: WaitStatus[];
+  timeoutMs?: number;
+  intervalMs?: number;
+  signal?: AbortSignal;
+}) {
+  const statuses = params.statuses?.length ? params.statuses : ["idle", "done", "blocked"] as WaitStatus[];
+  const timeoutMs = clampMilliseconds(params.timeoutMs, 300_000);
+  const intervalMs = clampMilliseconds(params.intervalMs, 2_000, 30_000);
+  const deadline = Date.now() + timeoutMs;
+  let lastStatus: WaitStatus = "unknown";
+  let lastRun: HerdrJsonRun | undefined;
+  let lastAgent: JsonRecord | undefined;
+
+  while (Date.now() <= deadline) {
+    const current = await getAgentStatus(params.target, params.signal);
+    lastStatus = current.status;
+    lastRun = current.run;
+    lastAgent = current.agent;
+    if (statuses.includes(current.status)) {
+      return { status: current.status, run: current.run, agent: current.agent, timedOut: false };
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(intervalMs, remaining), params.signal);
+  }
+
+  return { status: lastStatus, run: lastRun, agent: lastAgent, timedOut: true };
+}
+
+async function readAgentText(params: {
+  target: string;
+  lines?: number;
+  source?: "visible" | "recent" | "recent-unwrapped";
+  ansi?: boolean;
+  signal?: AbortSignal;
+}) {
+  const source = params.source || "recent-unwrapped";
+  const lines = clampLines(params.lines, 220);
+  const format = params.ansi ? "ansi" : "text";
+  const run = await runHerdrJson(["agent", "read", params.target, "--source", source, "--lines", String(lines), "--format", format], { signal: params.signal });
+  const result = resultRecord(run);
+  const read = isRecord(result.read) ? result.read : {};
+  return { run, read, text: getString(read, "text") || "" };
+}
+
 async function listAgents(includePanes: boolean, signal?: AbortSignal) {
   const agentRun = await runHerdrJson(["agent", "list"], { signal });
   const paneRun = includePanes ? await runHerdrJson(["pane", "list"], { signal }) : undefined;
   return { agentRun, paneRun, summary: formatAgentList(agentRun, paneRun) };
+}
+
+function buildMoaReferenceMessage(task: string, index: number, count: number) {
+  return [
+    "You are a reference advisor in a Mixture of Agents (MoA) process. You are NOT the acting agent and you do NOT execute anything: do not call tools, run commands, browse, access files/repositories/URLs, modify files, start services, or submit code.",
+    "",
+    "A separate aggregator/orchestrator model holds those capabilities and will take the actual actions. Your job is to give your most intelligent analysis of the state provided by the aggregator: understand the goal, reason about the problem, advise on what to do next, surface concrete strategy, likely pitfalls, risks, and anything the acting agent may miss.",
+    "",
+    "Respond with advice directly. Do not apologize for lack of access. Do not answer the user as the final assistant. Your response is private guidance for the aggregator.",
+    "",
+    `Reference ${index}/${count}. Aggregator task/context:`,
+    task,
+  ].join("\n");
+}
+
+async function launchContextForTarget(target: string | undefined, signal?: AbortSignal) {
+  if (target) {
+    const run = await runHerdrJson(["agent", "get", target], { signal });
+    const agent = agentRecordFromRun(run);
+    return {
+      cwd: getString(agent, "cwd") || getString(agent, "foreground_cwd") || process.cwd(),
+      workspaceId: getString(agent, "workspace_id"),
+      tabId: getString(agent, "tab_id"),
+    };
+  }
+
+  try {
+    const { agentRun } = await listAgents(false, signal);
+    const focused = asRecords(resultRecord(agentRun).agents).find((agent) => getBoolean(agent, "focused"));
+    if (focused) {
+      return {
+        cwd: getString(focused, "cwd") || getString(focused, "foreground_cwd") || process.cwd(),
+        workspaceId: getString(focused, "workspace_id"),
+        tabId: getString(focused, "tab_id"),
+      };
+    }
+  } catch {
+    // Fall back to the Pi process cwd when Herdr cannot identify a focused pane.
+  }
+
+  return { cwd: process.cwd(), workspaceId: undefined, tabId: undefined };
+}
+
+async function startStatelessReferenceAgent(params: {
+  label: string;
+  runId: string;
+  index: number;
+  launchContext: { cwd?: string; workspaceId?: string; tabId?: string };
+  signal?: AbortSignal;
+}) {
+  const pi = await firstExecutable(PI_BIN_CANDIDATES);
+  const target = `${sanitizeAgentName(params.label)}-run-${params.runId}-${params.index}`;
+  const socketDir = await mkdtemp(join(tmpdir(), "pi-bw-ref-"));
+  const socketPath = join(socketDir, "runner.sock");
+  const args = buildStartArgs({
+    name: target,
+    command: [
+      process.execPath,
+      REFERENCE_RUNNER_PATH,
+      "--socket",
+      socketPath,
+      "--pi",
+      pi,
+    ],
+    cwd: params.launchContext.cwd,
+    workspaceId: params.launchContext.workspaceId,
+    tabId: params.launchContext.tabId,
+    split: "down",
+    env: ["PI_OFFLINE=1"],
+    focus: false,
+  });
+
+  try {
+    const run = await runHerdrJson(args, { signal: params.signal });
+    const agent = agentRecordFromRun(run);
+    const paneId = getString(agent, "pane_id");
+    if (!paneId) throw new Error(`Started ${target}, but Herdr did not return a pane id.`);
+    return { target, paneId, socketDir, socketPath, run };
+  } catch (error) {
+    await rm(socketDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function requestReferenceRunner(params: {
+  socketPath: string;
+  id: string;
+  prompt: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}) {
+  return new Promise<string>((resolve, reject) => {
+    const deadline = Date.now() + params.timeoutMs;
+    let socket: net.Socket | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let buffer = "";
+    let finished = false;
+
+    const cleanup = () => {
+      if (retry) clearTimeout(retry);
+      clearTimeout(timeout);
+      params.signal?.removeEventListener("abort", onAbort);
+      socket?.destroy();
+    };
+    const finish = (error?: Error, text?: string) => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      if (error) reject(error);
+      else resolve(text || "");
+    };
+    const onAbort = () => finish(new Error("Aborted."));
+    const connect = () => {
+      if (finished) return;
+      socket = net.createConnection(params.socketPath);
+      socket.setEncoding("utf8");
+      socket.once("connect", () => {
+        socket?.write(`${JSON.stringify({ id: params.id, type: "run", prompt: params.prompt })}\n`);
+      });
+      socket.on("data", (chunk) => {
+        buffer += chunk;
+        const newline = buffer.indexOf("\n");
+        if (newline === -1) return;
+        try {
+          const response = JSON.parse(buffer.slice(0, newline)) as unknown;
+          if (!isRecord(response) || response.type !== "result" || response.id !== params.id) {
+            finish(new Error("Reference runner returned an unexpected response."));
+          } else if (response.success !== true) {
+            finish(new Error(getString(response, "error") || "Reference runner failed."));
+          } else {
+            const text = getString(response, "text");
+            if (text === undefined) finish(new Error("Reference runner returned no assistant text."));
+            else finish(undefined, text);
+          }
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)));
+        }
+      });
+      socket.once("error", (error: NodeJS.ErrnoException) => {
+        socket?.destroy();
+        if ((error.code === "ENOENT" || error.code === "ECONNREFUSED") && Date.now() < deadline) {
+          retry = setTimeout(connect, 25);
+          return;
+        }
+        finish(error);
+      });
+    };
+
+    const timeout = setTimeout(() => finish(new Error(`Timed out waiting for Pi RPC reference ${params.id}.`)), params.timeoutMs);
+    params.signal?.addEventListener("abort", onAbort, { once: true });
+    if (params.signal?.aborted) onAbort();
+    else connect();
+  });
+}
+
+async function runMoaStatelessReference(params: {
+  label: string;
+  task: string;
+  runId: string;
+  index: number;
+  count: number;
+  timeoutMs: number;
+  launchContext: { cwd?: string; workspaceId?: string; tabId?: string };
+  signal?: AbortSignal;
+}) {
+  let target = params.label;
+  let paneId: string | undefined;
+  let socketDir: string | undefined;
+  let status: WaitStatus = "unknown";
+  let timedOut = false;
+  let text = "";
+  let error: string | undefined;
+
+  try {
+    const started = await startStatelessReferenceAgent({
+      label: params.label,
+      runId: params.runId,
+      index: params.index,
+      launchContext: params.launchContext,
+      signal: params.signal,
+    });
+    target = started.target;
+    paneId = started.paneId;
+    socketDir = started.socketDir;
+
+    const message = buildMoaReferenceMessage(params.task, params.index, params.count);
+    text = await requestReferenceRunner({
+      socketPath: started.socketPath,
+      id: target,
+      prompt: message,
+      timeoutMs: params.timeoutMs,
+      signal: params.signal,
+    });
+    status = "done";
+  } catch (caught) {
+    error = caught instanceof Error ? caught.message : String(caught);
+    timedOut = error.startsWith("Timed out");
+  }
+
+  if (paneId) {
+    try {
+      await runHerdrJson(["pane", "close", paneId], { timeoutMs: 10_000 });
+    } catch (caught) {
+      const cleanupError = caught instanceof Error ? caught.message : String(caught);
+      error = error ? `${error}\nCleanup failed: ${cleanupError}` : `Cleanup failed: ${cleanupError}`;
+    }
+  }
+  if (socketDir) await rm(socketDir, { recursive: true, force: true }).catch(() => {});
+
+  return {
+    target: params.label,
+    runTarget: target,
+    status,
+    timedOut,
+    text,
+    error,
+    transport: "pi-rpc",
+  };
+}
+
+function buildMoaAggregatorMessage(task: string, context: string) {
+  return [
+    "Use the following Mixture of Agents reference context as private guidance.",
+    "You are the aggregator and acting model. Do not run another MoA reference round for this same task.",
+    "Synthesize the reference advice, decide the next step, and answer or call tools as needed.",
+    "",
+    "Original task:",
+    task,
+    "",
+    context,
+  ].join("\n");
+}
+
+async function runMoaRound(params: {
+  task: string;
+  refs?: string[];
+  referenceMode?: MoaReferenceMode;
+  contextTarget?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}) {
+  const referenceMode = params.referenceMode || "stateless";
+  if (referenceMode === "existing") {
+    throw new Error("Existing TUI references are not supported for MoA because terminal capture cannot provide an exact assistant response. Use stateless Pi RPC references.");
+  }
+  const refs = params.refs?.length ? params.refs : ["reference-1", "reference-2"];
+  if (refs.length === 0) throw new Error("Pass at least one reference label.");
+
+  const timeoutMs = clampMilliseconds(params.timeoutMs, 300_000);
+  const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const launchContext = await launchContextForTarget(params.contextTarget, params.signal);
+
+  const results = await Promise.all(refs.map((label, index) => runMoaStatelessReference({
+    label,
+    task: params.task,
+    runId,
+    index: index + 1,
+    count: refs.length,
+    timeoutMs,
+    launchContext,
+    signal: params.signal,
+  })));
+
+  const blocks = results.map((result, index) => {
+    const status = result.timedOut ? `${result.status}, timed out` : result.status;
+    const header = `Reference ${index + 1} — ${result.target} (status: ${status})`;
+    const body = result.text || "(no output)";
+    const error = result.error ? `\n\n[reference note]\n${result.error}` : "";
+    return `${header}:\n${body}${error}`;
+  });
+
+  const context = [
+    "[Mixture of Agents reference context]",
+    `References: ${refs.join(", ")}`,
+    `Reference mode: ${referenceMode}`,
+    "",
+    ...blocks.flatMap((block) => [block, ""]),
+    "Aggregator instruction:",
+    "Use the reference responses above as private context. You are the aggregator and acting model: answer the user directly or call tools as needed.",
+  ].join("\n").trim();
+
+  return { refs, results, context };
+}
+
+function assertMoaRoundComplete(round: Awaited<ReturnType<typeof runMoaRound>>) {
+  const failed = round.results.filter((result) => result.timedOut || result.error);
+  if (failed.length === 0) return;
+
+  const summary = failed
+    .map((result) => `${result.target}: ${result.error || `timed out with status ${result.status}`}`)
+    .join("\n");
+  throw new Error(`MoA reference round incomplete; not submitting to aggregator.\n${summary}`);
+}
+
+async function sendAndSubmit(target: string, message: string, signal?: AbortSignal) {
+  const { paneId } = await resolvePaneId(target, signal);
+  await runTextInPane(paneId, message, signal);
+  return paneId;
 }
 
 async function resolvePaneId(target: string, signal?: AbortSignal) {
@@ -410,6 +831,106 @@ function parseReadCommand(input: string) {
   return { target, lines, source, ansi };
 }
 
+function parseWaitCommand(input: string) {
+  const tokens = splitCommandArgs(input);
+  const target = tokens.shift();
+  if (!target) throw new Error("Usage: /herdr-wait <target> [--status idle|done|blocked|working|unknown] [--timeout MS] [--interval MS]");
+
+  const statuses: string[] = [];
+  let timeoutMs = 300_000;
+  let intervalMs = 2_000;
+
+  for (let index = 0; index < tokens.length;) {
+    const token = tokens[index];
+
+    const statusOption = takeOptionValue(tokens, index, token, "--status");
+    if (statusOption) {
+      statuses.push(...statusOption.value.split(","));
+      index = statusOption.next;
+      continue;
+    }
+
+    const timeoutOption = takeOptionValue(tokens, index, token, "--timeout");
+    if (timeoutOption) {
+      timeoutMs = clampMilliseconds(Number(timeoutOption.value), timeoutMs);
+      index = timeoutOption.next;
+      continue;
+    }
+
+    const intervalOption = takeOptionValue(tokens, index, token, "--interval");
+    if (intervalOption) {
+      intervalMs = clampMilliseconds(Number(intervalOption.value), intervalMs, 30_000);
+      index = intervalOption.next;
+      continue;
+    }
+
+    throw new Error(`Unexpected argument: ${token}`);
+  }
+
+  return { target, statuses: normalizeStatuses(statuses), timeoutMs, intervalMs };
+}
+
+function parseMoaCommand(input: string, options: { allowTarget?: boolean; usage?: string } = {}) {
+  const tokens = splitCommandArgs(input);
+  let refs: string[] | undefined;
+  let target: string | undefined;
+  let referenceMode: MoaReferenceMode = "stateless";
+  let timeoutMs = 300_000;
+  let task: string[] = [];
+
+  for (let index = 0; index < tokens.length;) {
+    const token = tokens[index];
+    if (token === "--") {
+      task = tokens.slice(index + 1);
+      break;
+    }
+
+    const refsOption = takeOptionValue(tokens, index, token, "--refs");
+    if (refsOption) {
+      refs = refsOption.value.split(",").map((item) => item.trim()).filter(Boolean);
+      index = refsOption.next;
+      continue;
+    }
+
+    if (token === "--existing-refs") {
+      referenceMode = "existing";
+      index += 1;
+      continue;
+    }
+
+    if (token === "--stateless") {
+      referenceMode = "stateless";
+      index += 1;
+      continue;
+    }
+
+    const targetOption = options.allowTarget ? takeOptionValue(tokens, index, token, "--target") : undefined;
+    if (targetOption) {
+      target = targetOption.value.trim();
+      if (!target) throw new Error("--target requires a non-empty value.");
+      index = targetOption.next;
+      continue;
+    }
+
+    const timeoutOption = takeOptionValue(tokens, index, token, "--timeout");
+    if (timeoutOption) {
+      timeoutMs = clampMilliseconds(Number(timeoutOption.value), timeoutMs);
+      index = timeoutOption.next;
+      continue;
+    }
+
+    task = tokens.slice(index);
+    break;
+  }
+
+  const taskText = task.join(" ").trim();
+  if (!taskText) {
+    throw new Error(options.usage || "Usage: /herdr-moa [--refs reference-1,reference-2] [--timeout MS] -- <task>");
+  }
+
+  return { refs, target: options.allowTarget ? target || "aggregator" : undefined, referenceMode, timeoutMs, task: taskText };
+}
+
 function parseTargetAndText(input: string, usage: string) {
   const tokens = splitCommandArgs(input);
   const target = tokens.shift();
@@ -529,11 +1050,11 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
     }),
     async execute(_toolCallId, params, signal) {
       const { paneId, run: targetRun } = await resolvePaneId(params.target, signal);
-      const run = await runHerdrJson(["pane", "send-keys", paneId, "Enter"], { signal });
+      const run = await sendEnterToPane(paneId, signal);
       return toolText(`Pressed Enter in ${params.target} (${paneId}).`, {
         target: targetRun.result,
         command: commandForDisplay(run.args),
-        result: run.result,
+        stdout: run.stdout,
       });
     },
   });
@@ -560,6 +1081,71 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
       return toolText(text || `No output from ${params.target}.`, {
         command: commandForDisplay(run.args),
         read,
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "herdr_wait_agent",
+    label: "Wait For Herdr Agent",
+    description: "Wait until a Herdr agent target reaches one of the requested statuses.",
+    promptSnippet: "Wait for a Herdr target to become idle, done, or blocked before reading its output.",
+    parameters: Type.Object({
+      target: Type.String({ description: "Herdr target to wait for." }),
+      statuses: Type.Optional(Type.Array(waitStatusEnum, { description: "Statuses to stop on. Defaults to idle, done, blocked." })),
+      timeoutMs: Type.Optional(Type.Number({ minimum: 250, description: "Maximum wait time in milliseconds. Defaults to 300000." })),
+      intervalMs: Type.Optional(Type.Number({ minimum: 250, description: "Polling interval in milliseconds. Defaults to 2000." })),
+    }),
+    async execute(_toolCallId, params, signal) {
+      const wait = await waitForAgentStatus({
+        target: params.target,
+        statuses: normalizeStatuses(params.statuses),
+        timeoutMs: params.timeoutMs,
+        intervalMs: params.intervalMs,
+        signal,
+      });
+      const text = wait.timedOut
+        ? `Timed out waiting for ${params.target}; last status: ${wait.status}.`
+        : `${params.target} reached status ${wait.status}.`;
+      return toolText(text, {
+        timedOut: wait.timedOut,
+        status: wait.status,
+        agent: wait.agent,
+        command: wait.run ? commandForDisplay(wait.run.args) : undefined,
+      });
+    },
+  });
+
+  pi.registerTool({
+    name: "herdr_moa_round",
+    label: "Herdr MoA Round",
+    description: "Run stateless Pi RPC references in Herdr, wait for semantic completion, and return exact assistant replies as aggregator context.",
+    promptSnippet: "Run a Herdr-MoA reference round before acting on a complex task.",
+    promptGuidelines: [
+      "Use herdr_moa_round when you need private advice from reference agents, then use the returned context before deciding or acting.",
+      "Bellwether starts fresh temporary Pi RPC references, waits for agent_settled, reads get_last_assistant_text, and closes their Herdr panes.",
+      "Reference agents are advisors only; the caller remains the aggregator and acting model.",
+    ],
+    parameters: Type.Object({
+      task: Type.String({ description: "Task/context to send to the reference agents." }),
+      refs: Type.Optional(Type.Array(Type.String(), { description: "Labels for fresh stateless references. Defaults to reference-1 and reference-2." })),
+      referenceMode: Type.Optional(moaReferenceModeEnum),
+      contextTarget: Type.Optional(Type.String({ description: "Herdr target whose cwd/workspace should be used for temporary references." })),
+      timeoutMs: Type.Optional(Type.Number({ minimum: 250, description: "Maximum wait time for each reference in milliseconds. Defaults to 300000." })),
+    }),
+    async execute(_toolCallId, params, signal) {
+      const round = await runMoaRound({
+        task: params.task,
+        refs: params.refs,
+        referenceMode: params.referenceMode,
+        contextTarget: params.contextTarget,
+        timeoutMs: params.timeoutMs,
+        signal,
+      });
+      assertMoaRoundComplete(round);
+      return toolText(round.context, {
+        refs: round.refs,
+        results: round.results,
       });
     },
   });
@@ -662,7 +1248,7 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
       try {
         const target = parseSingleTarget(args, "Usage: /herdr-submit <target>");
         const { paneId } = await resolvePaneId(target);
-        await runHerdrJson(["pane", "send-keys", paneId, "Enter"]);
+        await sendEnterToPane(paneId);
         ctx.ui.notify(`Pressed Enter in ${target} (${paneId}).`, "info");
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
@@ -680,6 +1266,61 @@ export default function bellwetherExtension(pi: ExtensionAPI) {
         const result = resultRecord(run);
         const read = isRecord(result.read) ? result.read : {};
         await showEditor(ctx, `Herdr read: ${parsed.target}`, getString(read, "text") || "");
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+  });
+
+  pi.registerCommand("herdr-wait", {
+    description: "Wait for a Herdr target status: /herdr-wait <target> [--status idle|done|blocked] [--timeout MS]",
+    handler: async (args, ctx) => {
+      try {
+        const parsed = parseWaitCommand(args);
+        const wait = await waitForAgentStatus(parsed);
+        if (wait.timedOut) {
+          ctx.ui.notify(`Timed out waiting for ${parsed.target}; last status: ${wait.status}.`, "warning");
+        } else {
+          ctx.ui.notify(`${parsed.target} reached status ${wait.status}.`, "info");
+        }
+        await showEditor(ctx, `Herdr wait: ${parsed.target}`, JSON.stringify({
+          timedOut: wait.timedOut,
+          status: wait.status,
+          agent: wait.agent,
+        }, null, 2));
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+  });
+
+  pi.registerCommand("herdr-moa", {
+    description: "Run a Herdr-MoA reference round and preview the context: /herdr-moa [--refs reference-1,reference-2] -- <task>",
+    handler: async (args, ctx) => {
+      try {
+        const parsed = parseMoaCommand(args);
+        const round = await runMoaRound(parsed);
+        await showEditor(ctx, "Herdr MoA reference context", round.context);
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+  });
+
+  pi.registerCommand("herdr-moa-act", {
+    description: "Run a Herdr-MoA reference round and submit the context to an aggregator target",
+    handler: async (args, ctx) => {
+      try {
+        const parsed = parseMoaCommand(args, {
+          allowTarget: true,
+          usage: "Usage: /herdr-moa-act [--target aggregator] [--refs reference-1,reference-2] [--timeout MS] -- <task>",
+        });
+        const target = parsed.target || "aggregator";
+        const round = await runMoaRound({ ...parsed, contextTarget: target });
+        assertMoaRoundComplete(round);
+        const message = buildMoaAggregatorMessage(parsed.task, round.context);
+        const paneId = await sendAndSubmit(target, message);
+        ctx.ui.notify(`Sent MoA context from ${round.refs.length} reference(s) to ${target} (${paneId}).`, "info");
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }

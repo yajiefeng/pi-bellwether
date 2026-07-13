@@ -20,6 +20,7 @@ Generic Herdr control belongs here. Product-specific loop behavior belongs in do
 ```bash
 npm install --ignore-scripts
 npm run check
+npm test
 npm run smoke
 pi-notes brain check
 ```

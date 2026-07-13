@@ -7,18 +7,19 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/joelhooks/pi-bellwether"
+    "url": "https://github.com/yajiefeng/pi-bellwether"
   },
-  "homepage": "https://github.com/joelhooks/pi-bellwether#readme",
+  "homepage": "https://github.com/yajiefeng/pi-bellwether#readme",
   "bugs": {
-    "url": "https://github.com/joelhooks/pi-bellwether/issues"
+    "url": "https://github.com/yajiefeng/pi-bellwether/issues"
   },
   "pi": {
     "extensions": ["./extensions"],
     "skills": ["./skills"]
   },
   "scripts": {
-    "check": "bun --check extensions/pi-bellwether.ts",
+    "check": "node --experimental-strip-types --check extensions/pi-bellwether.ts && node --check bin/pi-bellwether-reference-runner.mjs",
+    "test": "node --test tests/*.test.*",
     "smoke": "bash -lc 'PI_OFFLINE=1 pi -e . --help >/tmp/pi-bellwether-help.out 2>/tmp/pi-bellwether-help.err; status=$?; rg -n \"pi-bellwether|herdr_|cannot load|Error loading\" /tmp/pi-bellwether-help.out /tmp/pi-bellwether-help.err || true; exit $status'"
   },
   "peerDependencies": {
